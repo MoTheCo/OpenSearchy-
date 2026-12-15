@@ -435,7 +435,7 @@ function closeAgent() {
 
 function renderSecurity() {
   $("tab-security").replaceChildren(
-    el("p", "hint", "Der Speicher liegt verschlüsselt (AES-256-GCM, Schlüssel per PBKDF2 aus dem Master-Passwort) auf diesem Gerät im Anwendungsordner. Chats sind darin ebenfalls verschlüsselt."),
+    el("p", "hint", "Der Vault wird hybrid verschlüsselt: ML-KEM-768 und ein aus dem Master-Passwort abgeleiteter Schlüssel werden per HKDF kombiniert; AES-256-GCM verschlüsselt die Daten. Geteilte Chats erhalten zusätzlich eine ML-KEM-768-Schlüsselvereinbarung pro Verbindung."),
     section("Dateiloses Wort-Backup", wordBackupExport()),
     section("Wort-Backup wiederherstellen", wordImportForm()),
     section("Master-Passwort ändern", passwordForm()),
@@ -447,7 +447,7 @@ function wordBackupExport() {
   const note = el(
     "p",
     "hint",
-    "Die Wortfolge enthält den gesamten Speicher in geschützter Wortkodierung, aber ohne Passwortschutz. Wer die vollständige Wortfolge besitzt, kann die Daten lesen. Sie ist deshalb lang und muss wie ein Klartextgeheimnis behandelt werden."
+    "Neue OSY3-Wort-Backups enthalten den verschlüsselten Vault und benötigen beim Wiederherstellen das Backup-Master-Passwort. Bewahre die Wortfolge trotzdem sicher auf. Alte OSY2-Backups waren unverschlüsselt und werden nur noch zur Migration akzeptiert."
   );
   const output = el("textarea", "word-backup-output", undefined, {
     rows: "7",
@@ -488,9 +488,14 @@ function wordBackupExport() {
 function wordImportForm() {
   const words = el("textarea", null, undefined, {
     rows: "8",
-    placeholder: "OSY2 ...",
+    placeholder: "OSY3 ...",
     spellcheck: "false",
-    "aria-label": "OSY2-Wortfolge",
+    "aria-label": "Wort-Backup",
+  });
+  const backupPassword = el("input", null, undefined, {
+    type: "password",
+    placeholder: "Backup-Master-Passwort (OSY3)",
+    autocomplete: "current-password",
   });
   const password = el("input", null, undefined, {
     type: "password",
@@ -504,8 +509,9 @@ function wordImportForm() {
     if (!words.value.trim()) return showError(error, "Bitte die vollständige Wortfolge einfügen.");
     if (!(await confirmDialog("Den aktuellen Speicher durch die Wortfolge ersetzen?", "Ersetzen"))) return;
     try {
-      await importVaultWords(words.value, password.value);
+      await importVaultWords(words.value, password.value, backupPassword.value || password.value);
       password.value = "";
+      backupPassword.value = "";
       words.value = "";
       await commit({ replaced: true });
     } catch (err) {
@@ -514,8 +520,9 @@ function wordImportForm() {
   });
   const stack = el("div", "stack word-backup");
   stack.append(
-    el("p", "hint", "OSY2 wird importiert und erhält ein neues Master-Passwort. Zeilenumbrüche und Leerzeichen werden ignoriert."),
+    el("p", "hint", "OSY3 wird mit dem Backup-Passwort entschlüsselt und mit dem neuen Passwort wieder verschlüsselt. Alte unverschlüsselte OSY2-Backups werden zur Migration ebenfalls angenommen."),
     words,
+    backupPassword,
     password,
     run,
     error

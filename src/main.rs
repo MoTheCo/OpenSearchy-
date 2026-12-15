@@ -1,17 +1,26 @@
 use axum::{
-    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, DefaultBodyLimit, Path, Query, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Path, Query, State,
+    },
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use copilot_sdk::{
     Client, ClientMode, ClientOptions, CreateSessionOptions, MessageOptions, SystemMessageConfig,
 };
-use serde_json::{json, Value};
+use ml_kem::{
+    kem::{Decapsulate, Encapsulate, Generate, KeyExport, TryKeyInit},
+    Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed,
+};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
+use zeroize::{Zeroize, Zeroizing};
 
 const INDEX: &str = include_str!("index.html");
 const APP: &str = include_str!("app.js");
@@ -49,6 +58,9 @@ async fn main() {
         .route("/api/maps/nearby", get(map_nearby))
         .route("/api/copilot/v1/models", get(copilot_models))
         .route("/api/copilot/v1/chat/completions", post(copilot_chat))
+        .route("/api/crypto/mlkem/keygen", post(mlkem_keygen))
+        .route("/api/crypto/mlkem/encapsulate", post(mlkem_encapsulate))
+        .route("/api/crypto/mlkem/decapsulate", post(mlkem_decapsulate))
         .route("/api/chat/rooms/{room_id}/signal", get(room_signal))
         .route(
             "/api/store/{name}",
@@ -80,6 +92,13 @@ fn copilot_request_prompt(request: &CopilotChatRequest) -> Result<(String, Strin
     if request.messages.is_empty() || request.messages.len() > 50 {
         return Err("Die Nachrichtenanzahl muss zwischen 1 und 50 liegen.");
     }
+    if request
+        .model
+        .as_deref()
+        .is_some_and(|model| model.is_empty() || model.len() > 128)
+    {
+        return Err("Ungültige Modell-ID.");
+    }
 
     let mut system = Vec::new();
     let mut conversation = Vec::new();
@@ -97,21 +116,25 @@ fn copilot_request_prompt(request: &CopilotChatRequest) -> Result<(String, Strin
         match message.role.as_str() {
             "system" => system.push(message.content.as_str()),
             "user" | "assistant" => {
-                let role = if message.role == "user" { "Nutzer" } else { "Assistent" };
+                let role = if message.role == "user" {
+                    "Nutzer"
+                } else {
+                    "Assistent"
+                };
                 conversation.push(format!("{role}: {}", message.content));
             }
             _ => unreachable!(),
         }
     }
 
-    if !conversation.iter().any(|message| message.starts_with("Nutzer: ")) {
+    if !conversation
+        .iter()
+        .any(|message| message.starts_with("Nutzer: "))
+    {
         return Err("Mindestens eine Nutzernachricht ist erforderlich.");
     }
 
-    Ok((
-        system.join("\n\n"),
-        conversation.join("\n\n"),
-    ))
+    Ok((system.join("\n\n"), conversation.join("\n\n")))
 }
 
 fn copilot_origin_allowed(headers: &HeaderMap) -> bool {
@@ -123,6 +146,114 @@ fn copilot_origin_allowed(headers: &HeaderMap) -> bool {
     })
 }
 
+fn decode_mlkem_bytes(value: &str, expected_len: usize) -> Result<Vec<u8>, &'static str> {
+    let bytes = BASE64.decode(value).map_err(|_| "Ungültige ML-KEM-Daten.")?;
+    if bytes.len() != expected_len {
+        return Err("Ungültige ML-KEM-Datenlänge.");
+    }
+    Ok(bytes)
+}
+
+fn mlkem_keypair() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), &'static str> {
+    let decapsulation_key = DecapsulationKey::<MlKem768>::try_generate()
+        .map_err(|_| "Der sichere Zufallszahlengenerator ist fehlgeschlagen.")?;
+    let public_key = decapsulation_key.encapsulation_key().to_bytes();
+    let private_seed = decapsulation_key
+        .to_seed()
+        .ok_or("Der ML-KEM-Schlüssel konnte nicht exportiert werden.")?;
+    Ok((public_key.to_vec(), Zeroizing::new(private_seed.to_vec())))
+}
+
+fn mlkem_encapsulate_bytes(
+    public_key: &[u8],
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), &'static str> {
+    let public_key = <EncapsulationKey<MlKem768> as TryKeyInit>::new_from_slice(public_key)
+        .map_err(|_| "Ungültiger ML-KEM-Public-Key.")?;
+    let (ciphertext, shared_secret) = public_key.encapsulate();
+    Ok((ciphertext.to_vec(), Zeroizing::new(shared_secret.to_vec())))
+}
+
+fn mlkem_decapsulate_bytes(
+    private_seed: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let private_seed = Seed::try_from(private_seed).map_err(|_| "Ungültiger ML-KEM-Private-Key.")?;
+    let private_key = DecapsulationKey::<MlKem768>::from_seed(private_seed);
+    let ciphertext = Ciphertext::<MlKem768>::try_from(ciphertext)
+        .map_err(|_| "Ungültiger ML-KEM-Ciphertext.")?;
+    Ok(Zeroizing::new(
+        private_key.decapsulate(&ciphertext).to_vec(),
+    ))
+}
+
+async fn mlkem_keygen(headers: HeaderMap) -> Response {
+    if !copilot_origin_allowed(&headers) {
+        return copilot_error(StatusCode::FORBIDDEN, "Ungültiger Anfrage-Ursprung.");
+    }
+    match mlkem_keypair() {
+        Ok((public_key, private_seed)) => Json(json!({
+            "publicKey": BASE64.encode(public_key),
+            "privateSeed": BASE64.encode(private_seed.as_slice())
+        }))
+        .into_response(),
+        Err(error) => copilot_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+#[derive(Deserialize)]
+struct MlKemEncapsulateRequest {
+    public_key: String,
+}
+
+async fn mlkem_encapsulate(
+    headers: HeaderMap,
+    Json(request): Json<MlKemEncapsulateRequest>,
+) -> Response {
+    if !copilot_origin_allowed(&headers) {
+        return copilot_error(StatusCode::FORBIDDEN, "Ungültiger Anfrage-Ursprung.");
+    }
+    let public_key = match decode_mlkem_bytes(&request.public_key, 1184) {
+        Ok(bytes) => bytes,
+        Err(error) => return copilot_error(StatusCode::BAD_REQUEST, error),
+    };
+    match mlkem_encapsulate_bytes(&public_key) {
+        Ok((ciphertext, shared_secret)) => Json(json!({
+            "ciphertext": BASE64.encode(ciphertext),
+            "sharedSecret": BASE64.encode(shared_secret.as_slice())
+        }))
+        .into_response(),
+        Err(error) => copilot_error(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+#[derive(Deserialize)]
+struct MlKemDecapsulateRequest {
+    private_seed: String,
+    ciphertext: String,
+}
+
+async fn mlkem_decapsulate(
+    headers: HeaderMap,
+    Json(mut request): Json<MlKemDecapsulateRequest>,
+) -> Response {
+    if !copilot_origin_allowed(&headers) {
+        return copilot_error(StatusCode::FORBIDDEN, "Ungültiger Anfrage-Ursprung.");
+    }
+    let private_seed = match decode_mlkem_bytes(&request.private_seed, 64) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(error) => return copilot_error(StatusCode::BAD_REQUEST, error),
+    };
+    request.private_seed.zeroize();
+    let ciphertext = match decode_mlkem_bytes(&request.ciphertext, 1088) {
+        Ok(bytes) => bytes,
+        Err(error) => return copilot_error(StatusCode::BAD_REQUEST, error),
+    };
+    match mlkem_decapsulate_bytes(&private_seed, &ciphertext) {
+        Ok(shared_secret) => Json(json!({"sharedSecret": BASE64.encode(shared_secret.as_slice())})).into_response(),
+        Err(error) => copilot_error(StatusCode::BAD_REQUEST, error),
+    }
+}
+
 fn copilot_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
@@ -130,7 +261,9 @@ fn copilot_error(status: StatusCode, message: impl Into<String>) -> Response {
 async fn start_copilot() -> Result<Client, String> {
     let options = ClientOptions::new(ClientMode::CodingAgent)
         .with_observability(|options| options.with_disable_client_telemetry(true));
-    Client::start(options).await.map_err(|error| error.to_string())
+    Client::start(options)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 async fn copilot_models(headers: HeaderMap) -> Response {
@@ -152,7 +285,8 @@ async fn copilot_models(headers: HeaderMap) -> Response {
                 "object": "model",
                 "owned_by": "GitHub Copilot"
             })).collect::<Vec<_>>()
-        })).into_response(),
+        }))
+        .into_response(),
         Err(error) => copilot_error(StatusCode::BAD_GATEWAY, error.to_string()),
     }
 }
@@ -201,13 +335,22 @@ async fn copilot_chat(headers: HeaderMap, Json(request): Json<CopilotChatRequest
     }
 
     let result = async {
-        let session = client.create_session(options).await.map_err(|error| error.to_string())?;
+        let session = client
+            .create_session(options)
+            .await
+            .map_err(|error| error.to_string())?;
         let response = session
             .send_and_wait(MessageOptions::new(prompt))
             .await
             .map_err(|error| error.to_string())?;
         response
-            .and_then(|event| event.data.get("content").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|event| {
+                event
+                    .data
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .ok_or_else(|| "Copilot hat keine Textantwort zurückgegeben.".to_owned())
     }
     .await;
@@ -1150,9 +1293,11 @@ async fn module(Path(name): Path<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        copilot_origin_allowed, copilot_request_prompt, directions_params, is_supported_serpapi_engine,
-        region_from_accept_language, sanitized_serpapi_error, serpapi_query_params, serpapi_region_params,
-        serpapi_search_term_parameter, CopilotChatRequest, CopilotMessage, DirectionsQuery, SerpApiQuery,
+        copilot_origin_allowed, copilot_request_prompt, decode_mlkem_bytes, directions_params,
+        is_supported_serpapi_engine, region_from_accept_language, sanitized_serpapi_error,
+        mlkem_decapsulate_bytes, mlkem_encapsulate_bytes, mlkem_keypair, serpapi_query_params,
+        serpapi_region_params, serpapi_search_term_parameter, CopilotChatRequest, CopilotMessage,
+        DirectionsQuery, SerpApiQuery,
     };
     use axum::http::{header, HeaderMap, HeaderValue};
 
@@ -1161,10 +1306,22 @@ mod tests {
         let request = CopilotChatRequest {
             model: Some("auto".to_owned()),
             messages: vec![
-                CopilotMessage { role: "system".to_owned(), content: "Be helpful.".to_owned() },
-                CopilotMessage { role: "user".to_owned(), content: "Hello".to_owned() },
-                CopilotMessage { role: "assistant".to_owned(), content: "Hi".to_owned() },
-                CopilotMessage { role: "user".to_owned(), content: "Again".to_owned() },
+                CopilotMessage {
+                    role: "system".to_owned(),
+                    content: "Be helpful.".to_owned(),
+                },
+                CopilotMessage {
+                    role: "user".to_owned(),
+                    content: "Hello".to_owned(),
+                },
+                CopilotMessage {
+                    role: "assistant".to_owned(),
+                    content: "Hi".to_owned(),
+                },
+                CopilotMessage {
+                    role: "user".to_owned(),
+                    content: "Again".to_owned(),
+                },
             ],
         };
         assert_eq!(
@@ -1180,23 +1337,61 @@ mod tests {
     fn rejects_invalid_copilot_chat_messages() {
         for messages in [
             vec![],
-            vec![CopilotMessage { role: "tool".to_owned(), content: "No tools".to_owned() }],
-            vec![CopilotMessage { role: "assistant".to_owned(), content: "No user".to_owned() }],
-            vec![CopilotMessage { role: "user".to_owned(), content: "x".repeat(32_001) }],
+            vec![CopilotMessage {
+                role: "tool".to_owned(),
+                content: "No tools".to_owned(),
+            }],
+            vec![CopilotMessage {
+                role: "assistant".to_owned(),
+                content: "No user".to_owned(),
+            }],
+            vec![CopilotMessage {
+                role: "user".to_owned(),
+                content: "x".repeat(32_001),
+            }],
         ] {
-            let request = CopilotChatRequest { model: None, messages };
+            let request = CopilotChatRequest {
+                model: None,
+                messages,
+            };
             assert!(copilot_request_prompt(&request).is_err());
         }
+        let invalid_model = CopilotChatRequest {
+            model: Some("x".repeat(129)),
+            messages: vec![CopilotMessage {
+                role: "user".to_owned(),
+                content: "Hello".to_owned(),
+            }],
+        };
+        assert!(copilot_request_prompt(&invalid_model).is_err());
     }
 
     #[test]
     fn only_allows_local_origins_for_copilot_requests() {
         let mut headers = HeaderMap::new();
         assert!(copilot_origin_allowed(&headers));
-        headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:3000"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:3000"),
+        );
         assert!(copilot_origin_allowed(&headers));
-        headers.insert(header::ORIGIN, HeaderValue::from_static("http://attacker.example"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://attacker.example"),
+        );
         assert!(!copilot_origin_allowed(&headers));
+    }
+
+    #[test]
+    fn mlkem768_encapsulation_roundtrips_and_rejects_invalid_lengths() {
+        let (public_key, private_seed) = mlkem_keypair().expect("ML-KEM key generation");
+        let (ciphertext, encapsulated_secret) =
+            mlkem_encapsulate_bytes(&public_key).expect("ML-KEM encapsulation");
+        let decapsulated_secret =
+            mlkem_decapsulate_bytes(&private_seed, &ciphertext).expect("ML-KEM decapsulation");
+        assert_eq!(encapsulated_secret, decapsulated_secret);
+        assert!(decode_mlkem_bytes("AA==", 1184).is_err());
+        assert!(mlkem_decapsulate_bytes(&private_seed, &[0; 1087]).is_err());
     }
 
     #[test]

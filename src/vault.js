@@ -4,7 +4,7 @@ const STORAGE_KEY = "opensearchy.vault";
 const SESSION_KEY = "opensearchy.session";
 const RECORD_NAME = "vault";
 const FORMAT = "opensearchy-vault";
-const VERSION = 1;
+const VERSION = 2;
 const ITERATIONS = 600000;
 const DEFAULT_PROVIDERS = [
   { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1" },
@@ -30,7 +30,8 @@ const WORD_SUFFIXES = [
 ];
 const WORDS = WORD_PREFIXES.flatMap((prefix) => WORD_SUFFIXES.map((suffix) => `${prefix}-${suffix}`));
 const WORD_INDEX = new Map(WORDS.map((word, index) => [word, index]));
-const WORD_BACKUP_MAGIC = "OSY2";
+const WORD_BACKUP_MAGIC = "OSY3";
+const LEGACY_WORD_BACKUP_MAGIC = "OSY2";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -72,10 +73,66 @@ function aesKey(raw) {
   return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
-async function newSession(password) {
+async function localKemRequest(path, payload) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: payload ? { "Content-Type": "application/json" } : {},
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error?.message ?? `ML-KEM-Fehler (HTTP ${response.status}).`);
+  return result;
+}
+
+export async function generateKemKeypair() {
+  const result = await localKemRequest("/api/crypto/mlkem/keygen");
+  return { publicKey: fromBase64(result.publicKey), privateSeed: fromBase64(result.privateSeed) };
+}
+
+export async function encapsulateKem(publicKey) {
+  const result = await localKemRequest("/api/crypto/mlkem/encapsulate", { public_key: toBase64(publicKey) });
+  return { ciphertext: fromBase64(result.ciphertext), sharedSecret: fromBase64(result.sharedSecret) };
+}
+
+export async function decapsulateKem(privateSeed, ciphertext) {
+  const result = await localKemRequest("/api/crypto/mlkem/decapsulate", {
+    private_seed: toBase64(privateSeed),
+    ciphertext: toBase64(ciphertext),
+  });
+  return fromBase64(result.sharedSecret);
+}
+
+async function deriveVaultKey(raw, sharedSecret, salt) {
+  const input = new Uint8Array(raw.length + sharedSecret.length);
+  input.set(raw);
+  input.set(sharedSecret, raw.length);
+  try {
+    const material = await crypto.subtle.importKey("raw", input, "HKDF", false, ["deriveKey"]);
+    return await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: encoder.encode("OpenSearchy vault v2 AES-256-GCM") },
+      material,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  } finally {
+    input.fill(0);
+    sharedSecret.fill(0);
+  }
+}
+
+async function newSession(password, keys = null) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const raw = await deriveRaw(password, salt, ITERATIONS);
-  return { key: await aesKey(raw), raw, salt, iterations: ITERATIONS };
+  const kem = keys ?? await generateKemKeypair();
+  return {
+    key: await aesKey(raw),
+    raw,
+    salt,
+    iterations: ITERATIONS,
+    kemPublicKey: kem.publicKey,
+    kemPrivateSeed: kem.privateSeed,
+  };
 }
 
 // Hält den abgeleiteten Schlüssel für den Tab, bis er geschlossen wird (sessionStorage).
@@ -83,28 +140,50 @@ function saveSession() {
   if (!session) return;
   sessionStorage.setItem(
     SESSION_KEY,
-    JSON.stringify({ raw: toBase64(session.raw), salt: toBase64(session.salt), iterations: session.iterations })
+    JSON.stringify({
+      raw: toBase64(session.raw),
+      salt: toBase64(session.salt),
+      iterations: session.iterations,
+      kemPublicKey: session.kemPublicKey ? toBase64(session.kemPublicKey) : null,
+      kemPrivateSeed: session.kemPrivateSeed ? toBase64(session.kemPrivateSeed) : null,
+    })
   );
 }
 
 async function seal() {
   if (!session || !data) throw new Error("Vault ist gesperrt.");
+  if (!session.kemPublicKey || !session.kemPrivateSeed) throw new Error("ML-KEM-Schlüssel fehlen.");
+  const kem = await encapsulateKem(session.kemPublicKey);
+  const contentKey = await deriveVaultKey(session.raw, kem.sharedSecret, session.salt);
+  const privateIv = crypto.getRandomValues(new Uint8Array(12));
+  const wrappedPrivateSeed = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: privateIv },
+    session.key,
+    session.kemPrivateSeed
+  );
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const cipher = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
-    session.key,
+    contentKey,
     encoder.encode(JSON.stringify(data))
   );
   return JSON.stringify({
     format: FORMAT,
     version: VERSION,
     kdf: { name: "PBKDF2", hash: "SHA-256", iterations: session.iterations, salt: toBase64(session.salt) },
+    kem: {
+      name: "ML-KEM-768",
+      publicKey: toBase64(session.kemPublicKey),
+      ciphertext: toBase64(kem.ciphertext),
+      privateKeyIv: toBase64(privateIv),
+      wrappedPrivateKey: toBase64(new Uint8Array(wrappedPrivateSeed)),
+    },
     cipher: { name: "AES-GCM", iv: toBase64(iv) },
     data: toBase64(new Uint8Array(cipher)),
   });
 }
 
-async function openEnvelope(text, password) {
+async function openEnvelope(text, password, savedSession = null) {
   if (!text) throw new Error("Kein Speicher vorhanden.");
   let envelope;
   try {
@@ -112,27 +191,50 @@ async function openEnvelope(text, password) {
   } catch {
     throw new Error("Datei ist kein gültiger Vault.");
   }
-  if (envelope.format !== FORMAT || envelope.version !== VERSION) {
+  if (envelope.format !== FORMAT || ![1, VERSION].includes(envelope.version)) {
     throw new Error("Unbekanntes Vault-Format.");
   }
 
   const salt = fromBase64(envelope.kdf.salt);
-  const raw = await deriveRaw(password, salt, envelope.kdf.iterations);
+  const iterations = envelope.kdf.iterations;
+  if (!Number.isSafeInteger(iterations) || iterations < 100_000 || iterations > 2_000_000) {
+    throw new Error("Ungültige Passwortableitung im Vault.");
+  }
+  const raw = savedSession?.raw ?? await deriveRaw(password, salt, iterations);
   const key = await aesKey(raw);
   let plain;
   try {
+    let contentKey = key;
+    let kemPublicKey = null;
+    let kemPrivateSeed = null;
+    if (envelope.version === VERSION) {
+      if (envelope.kem?.name !== "ML-KEM-768") throw new Error("Unbekanntes ML-KEM-Format.");
+      kemPublicKey = fromBase64(envelope.kem.publicKey);
+      if (savedSession?.kemPrivateSeed && savedSession.kemPublicKey
+        && toBase64(savedSession.kemPublicKey) === envelope.kem.publicKey) {
+        kemPrivateSeed = savedSession.kemPrivateSeed;
+      } else {
+        kemPrivateSeed = new Uint8Array(await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: fromBase64(envelope.kem.privateKeyIv) },
+          key,
+          fromBase64(envelope.kem.wrappedPrivateKey)
+        ));
+      }
+      const sharedSecret = await decapsulateKem(kemPrivateSeed, fromBase64(envelope.kem.ciphertext));
+      contentKey = await deriveVaultKey(raw, sharedSecret, salt);
+    }
     plain = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv: fromBase64(envelope.cipher.iv) },
-      key,
+      contentKey,
       fromBase64(envelope.data)
     );
+    return {
+      session: { key, raw, salt, iterations, kemPublicKey, kemPrivateSeed },
+      data: { ...emptyData(), ...JSON.parse(decoder.decode(plain)) },
+    };
   } catch {
-    throw new Error("Master-Passwort falsch oder Daten beschädigt.");
+    throw new Error("Master-Passwort falsch, ML-KEM-Dienst nicht erreichbar oder Daten beschädigt.");
   }
-  return {
-    session: { key, raw, salt, iterations: envelope.kdf.iterations },
-    data: { ...emptyData(), ...JSON.parse(decoder.decode(plain)) },
-  };
 }
 
 async function persist() {
@@ -171,8 +273,8 @@ export function vaultData() {
 }
 
 export async function exportVaultWords() {
-  if (!data) throw new Error("Vault ist gesperrt.");
-  const payload = encoder.encode(JSON.stringify(data));
+  if (!data || !session) throw new Error("Vault ist gesperrt.");
+  const payload = encoder.encode(await seal());
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
   const packet = new Uint8Array(4 + 4 + digest.length + payload.length);
   packet.set(encoder.encode(WORD_BACKUP_MAGIC), 0);
@@ -200,8 +302,8 @@ export async function exportVaultWords() {
 export async function decodeVaultWords(text) {
   const normalized = text.trim().toLowerCase().split(/\s+/);
   const magic = normalized.shift()?.toUpperCase();
-  if (magic !== WORD_BACKUP_MAGIC) {
-    throw new Error("Die Wortfolge beginnt nicht mit OSY2.");
+  if (![WORD_BACKUP_MAGIC, LEGACY_WORD_BACKUP_MAGIC].includes(magic)) {
+    throw new Error("Die Wortfolge beginnt weder mit OSY2 noch mit OSY3.");
   }
   if (!normalized.length) throw new Error("Die Wortfolge enthält keine Backup-Daten.");
 
@@ -237,19 +339,31 @@ export async function decodeVaultWords(text) {
   return { magic, payload: decoder.decode(payload) };
 }
 
-export async function importVaultWords(words, password) {
+export async function importVaultWords(words, password, backupPassword = password) {
   if (password.length < 8) throw new Error("Das neue Master-Passwort muss mindestens 8 Zeichen lang sein.");
-  const { payload } = await decodeVaultWords(words);
+  const backup = await decodeVaultWords(words);
   let restored;
-  try {
-    restored = JSON.parse(payload);
-  } catch {
-    throw new Error("Die Wortfolge enthält keinen gültigen OpenSearchy-Vault.");
+  let kemKeys = null;
+  if (backup.magic === WORD_BACKUP_MAGIC) {
+    if (!backupPassword) throw new Error("Das Backup-Master-Passwort ist erforderlich.");
+    const opened = await openEnvelope(backup.payload, backupPassword);
+    if (!opened.session.kemPrivateSeed) throw new Error("Das verschlüsselte Backup enthält keinen ML-KEM-Schlüssel.");
+    restored = opened.data;
+    kemKeys = {
+      publicKey: opened.session.kemPublicKey,
+      privateSeed: opened.session.kemPrivateSeed,
+    };
+  } else {
+    try {
+      restored = JSON.parse(backup.payload);
+    } catch {
+      throw new Error("Die Wortfolge enthält keinen gültigen OpenSearchy-Vault.");
+    }
+    if (restored?.format === FORMAT) {
+      throw new Error("Verschlüsselte Vault-Dateien können nicht als OSY2-Wort-Backup importiert werden.");
+    }
   }
-  if (restored?.format === FORMAT) {
-    throw new Error("Verschlüsselte Vault-Dateien können nicht als Wort-Backup importiert werden.");
-  }
-  const nextSession = await newSession(password);
+  const nextSession = await newSession(password, kemKeys);
   const nextData = withDefaultProviders(restored);
   const previousSession = session;
   const previousData = data;
@@ -279,6 +393,20 @@ export async function unlockVault(password) {
   const opened = await openEnvelope(stored, password);
   session = opened.session;
   data = withDefaultProviders(opened.data);
+  if (!session.kemPrivateSeed) {
+    const legacySession = session;
+    const legacyData = data;
+    const legacyStored = stored;
+    try {
+      session = await newSession(password);
+      await persist();
+    } catch (error) {
+      session = legacySession;
+      data = legacyData;
+      stored = legacyStored;
+      throw new Error(`Alter Vault konnte nicht auf ML-KEM migriert werden: ${error.message}`);
+    }
+  }
   saveSession();
 }
 
@@ -316,16 +444,19 @@ export async function restoreVault() {
   if (!saved || stored === null) return false;
   try {
     const savedSession = JSON.parse(saved);
-    const raw = fromBase64(savedSession.raw);
-    const key = await aesKey(raw);
-    const envelope = JSON.parse(stored);
-    const plain = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: fromBase64(envelope.cipher.iv) },
-      key,
-      fromBase64(envelope.data)
-    );
-    session = { key, raw, salt: fromBase64(savedSession.salt), iterations: savedSession.iterations };
-    data = withDefaultProviders(JSON.parse(decoder.decode(plain)));
+    const opened = await openEnvelope(stored, null, {
+      raw: fromBase64(savedSession.raw),
+      salt: fromBase64(savedSession.salt),
+      iterations: savedSession.iterations,
+      kemPublicKey: savedSession.kemPublicKey ? fromBase64(savedSession.kemPublicKey) : null,
+      kemPrivateSeed: savedSession.kemPrivateSeed ? fromBase64(savedSession.kemPrivateSeed) : null,
+    });
+    if (!opened.session.kemPrivateSeed) {
+      sessionStorage.removeItem(SESSION_KEY);
+      return false;
+    }
+    session = opened.session;
+    data = withDefaultProviders(opened.data);
     return true;
   } catch {
     sessionStorage.removeItem(SESSION_KEY);
@@ -338,7 +469,10 @@ export async function saveVault() {
 }
 
 export async function changePassword(password) {
-  session = await newSession(password);
+  session = await newSession(password, {
+    publicKey: session.kemPublicKey,
+    privateSeed: session.kemPrivateSeed,
+  });
   await persist();
   saveSession();
 }
