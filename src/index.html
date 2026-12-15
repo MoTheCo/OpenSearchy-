@@ -19,18 +19,32 @@
       <section class="search-panel">
         <form role="search" action="/" method="get" id="search-form">
           <svg class="search-leading-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>
-          <input type="search" name="q" placeholder="Alles durchsuchen …" autocomplete="off" required>
+          <input type="search" name="q" placeholder="Alles durchsuchen …" autocomplete="off" aria-describedby="search-hint search-suggestions-status" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-provider-suggestions" required>
+          <button type="button" id="search-settings-btn" class="icon-btn" title="Einstellungen" aria-label="Einstellungen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.42 2.46a1.7 1.7 0 0 0-1.9-.78 1.7 1.7 0 0 0-1.03 1.6h-2.9a1.7 1.7 0 0 0-1.03-1.6 1.7 1.7 0 0 0-1.9.78l-1.42-2.46.06-.06A1.7 1.7 0 0 0 8.6 15a1.7 1.7 0 0 0-1.47-.85H7V11.3h.13A1.7 1.7 0 0 0 8.6 10a1.7 1.7 0 0 0-.34-1.88l-.06-.06L9.62 5.6a1.7 1.7 0 0 0 1.9.78 1.7 1.7 0 0 0 1.03-1.6h2.9a1.7 1.7 0 0 0 1.03 1.6 1.7 1.7 0 0 0 1.9-.78l1.42 2.46-.06.06A1.7 1.7 0 0 0 19.4 10a1.7 1.7 0 0 0 1.47 1.3H21v2.85h-.13A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+          </button>
           <button type="submit" aria-label="Suche starten"><span>Suchen</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 4 8 8-8 8"/></svg></button>
+          <ul id="search-provider-suggestions" class="search-provider-suggestions" role="listbox" aria-label="Suchanbieter" hidden></ul>
         </form>
-        <nav class="tabs" aria-label="Ansicht">
-          <button type="button" class="tab-btn active" data-view="search" aria-pressed="true">Internet</button>
-          <button type="button" class="tab-btn" data-view="chat" aria-pressed="false">Chat</button>
-          <button type="button" class="tab-btn" data-view="images" aria-pressed="false">Bilder</button>
-          <button type="button" class="tab-btn" data-view="map" aria-pressed="false">Karte</button>
-        </nav>
+        <p class="search-hint" id="search-hint"><span id="search-hint-before">Mit </span><code>@</code><span id="search-hint-after"> einen Anbieter oder den Chat wählen; für die Standardsuche „Alle Anbieter“ wählen. Suchvorschläge senden Eingaben an SerpApi und können das Kontingent verbrauchen; für nicht unterstützte Anbieter stammen sie von Google.</span></p>
+        <p class="search-suggestions-status" id="search-suggestions-status" role="status" aria-live="polite"></p>
         <div id="view-search">
           <p id="status"></p>
           <ol id="results"></ol>
+          <section class="images-panel" id="images-panel" hidden>
+            <p class="images-status" id="images-status"></p>
+            <div class="image-results" id="image-results"></div>
+          </section>
+          <section class="map-panel" id="map-panel" hidden>
+            <p class="map-status" id="map-status"></p>
+            <div class="map-layout">
+              <div class="map-canvas" id="map-canvas" aria-label="OpenStreetMap-Karte"></div>
+              <ol class="map-results" id="map-results"></ol>
+            </div>
+            <p class="map-attribution">Für eine Route einen Kartenpunkt oder Treffer-Marker anklicken. Google-Maps-Links können eine andere Verbindung öffnen.</p>
+            <p class="map-attribution">„Website suchen“ ruft Ortsdetails über SerpApi ab und kann eine zusätzliche Suche verbrauchen.</p>
+            <p class="map-attribution">Kartenmaterial © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap-Mitwirkende</a></p>
+          </section>
         </div>
       </section>
       <div class="chat-workspace" id="chat-workspace" hidden>
@@ -45,6 +59,7 @@
           <div class="chat-header">
             <h2 id="chat-title">Chat</h2>
             <div class="chat-controls">
+              <button id="share-chat-btn" class="icon-btn" title="Gruppenchat teilen" aria-label="Gruppenchat teilen">↗</button>
               <button id="open-history-btn" class="icon-btn" title="Chat-Verlauf öffnen" aria-label="Chat-Verlauf öffnen">≡</button>
               <button id="new-chat-btn" class="icon-btn" title="Neuer Chat" aria-label="Neuer Chat">＋</button>
             </div>
@@ -52,25 +67,37 @@
           <div class="chat-messages" id="chat-messages"></div>
           <div class="chat-chips" id="chat-chips" hidden></div>
           <form class="chat-input-form" id="chat-form">
-            <textarea id="chat-input" placeholder="Frage stellen … (@ für Modell oder Agent)" rows="1" aria-label="Nachricht"></textarea>
+            <div class="chat-input-wrap" id="chat-input-wrap">
+              <textarea id="chat-input" placeholder="Frage stellen … (@ für Modell, Agent oder Suche)" rows="1" aria-label="Nachricht"></textarea>
+            </div>
             <button type="submit" id="chat-submit" disabled>Senden</button>
           </form>
         </aside>
       </div>
-      <section class="images-panel" id="images-panel" hidden>
-        <p class="images-status" id="images-status"></p>
-        <div class="image-results" id="image-results"></div>
-      </section>
-      <section class="map-panel" id="map-panel" hidden>
-        <p class="map-status" id="map-status"></p>
-        <div class="map-layout">
-          <div class="map-canvas" id="map-canvas" aria-label="OpenStreetMap-Karte"></div>
-          <ol class="map-results" id="map-results"></ol>
-        </div>
-        <p class="map-attribution">Kartenmaterial © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap-Mitwirkende</a></p>
-      </section>
       <span id="sources-count" hidden></span>
       <aside class="sources-panel" id="sources-panel" hidden></aside>
+    </div>
+  </div>
+  <div class="modal" id="peer-chat-modal" hidden>
+    <div class="modal-content small">
+      <h2>Gruppenchat</h2>
+      <p class="hint">Nachrichten werden direkt zwischen den Browsern übertragen. Der Server koordiniert nur die Verbindung. LLM-Antworten werden von der Person ausgelöst, deren Name mit @ erwähnt wird, und nutzen deren eigenen API-Schlüssel.</p>
+      <label for="peer-chat-name">Dein Anzeigename</label>
+      <input id="peer-chat-name" maxlength="40" autocomplete="nickname" placeholder="Name">
+      <p id="peer-chat-status" class="hint" role="status" aria-live="polite"></p>
+      <div id="peer-chat-invite" hidden>
+        <label for="peer-chat-link">Einladungslink</label>
+        <input id="peer-chat-link" readonly>
+        <button id="peer-chat-copy" class="btn-secondary" type="button">Link kopieren</button>
+      </div>
+      <div id="peer-chat-requests"></div>
+      <div id="peer-chat-participants"></div>
+      <div class="form-actions">
+        <button id="peer-chat-close" class="btn-secondary" type="button">Schließen</button>
+        <button id="peer-chat-leave" class="btn-danger" type="button" hidden>Gruppe verlassen</button>
+        <button id="peer-chat-create" class="btn-primary" type="button">Einladungslink erstellen</button>
+        <button id="peer-chat-join" class="btn-primary" type="button" hidden>Beitritt anfragen</button>
+      </div>
     </div>
   </div>
   <div class="modal" id="settings-modal" hidden>
@@ -150,6 +177,19 @@
     <div class="modal-content small">
       <h2 id="master-title">Master-Passwort</h2>
       <p id="master-text"></p>
+      <section id="master-welcome" hidden>
+        <p>OpenSearchy vereint Web-, Bild- und Kartensuche mit KI-Chats. Deine Provider, API-Schlüssel, Prompts und Chatverläufe werden in einem verschlüsselten Speicher auf diesem Gerät abgelegt.</p>
+        <p>Das Master-Passwort schützt diesen Speicher und wird weder gespeichert noch an einen Anbieter gesendet. Ohne Passwort oder ein zuvor erstelltes Wort-Backup sind deine Daten nicht wiederherstellbar. Wähle ein starkes Passwort, das du dir sicher merken kannst.</p>
+        <p>Nach der Einrichtung kannst du unter „Einstellungen“ Provider und API-Schlüssel hinzufügen. Erstelle außerdem unter „Sicherheit“ ein Wort-Backup und bewahre es getrennt von diesem Gerät auf.</p>
+        <div class="form-actions">
+          <button type="button" class="btn-secondary" id="master-welcome-cancel">Abbrechen</button>
+          <button type="button" class="btn-primary" id="master-welcome-continue">Weiter</button>
+        </div>
+      </section>
+      <div class="tabs master-tabs" id="master-tabs">
+        <button type="button" class="tab-btn active" id="master-login-tab">Passwort</button>
+        <button type="button" class="tab-btn" id="master-recovery-tab">Passwort vergessen</button>
+      </div>
       <form id="master-key-form">
         <div class="form-group">
           <label for="master-password">Passwort</label>
@@ -163,6 +203,26 @@
         <div class="form-actions">
           <button type="button" class="btn-secondary" id="master-cancel">Abbrechen</button>
           <button type="submit" class="btn-primary" id="master-submit">Entsperren</button>
+        </div>
+      </form>
+      <form id="master-recovery-form" hidden>
+        <p class="hint">Stelle den Vault aus einer OSY2-Wortfolge wieder her und lege danach ein neues Master-Passwort fest.</p>
+        <div class="form-group">
+          <label for="master-recovery-seed">Wortfolge</label>
+          <textarea id="master-recovery-seed" rows="7" placeholder="OSY2 …" spellcheck="false" required></textarea>
+        </div>
+        <div class="form-group">
+          <label for="master-recovery-password">Neues Master-Passwort</label>
+          <input type="password" id="master-recovery-password" minlength="8" autocomplete="new-password" required>
+        </div>
+        <div class="form-group">
+          <label for="master-recovery-confirm">Neues Passwort wiederholen</label>
+          <input type="password" id="master-recovery-confirm" minlength="8" autocomplete="new-password" required>
+        </div>
+        <p class="form-error" id="master-recovery-error" hidden></p>
+        <div class="form-actions">
+          <button type="button" class="btn-secondary" id="master-recovery-cancel">Abbrechen</button>
+          <button type="submit" class="btn-primary" id="master-recovery-submit">Vault wiederherstellen</button>
         </div>
       </form>
     </div>

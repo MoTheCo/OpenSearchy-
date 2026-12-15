@@ -21,15 +21,6 @@ export function pickOpenRouter(providers) {
   ) ?? null;
 }
 
-export function pickBrave(providers) {
-  return providers.find((provider) =>
-    provider.apiKey && (
-      provider.id === "brave-search"
-      || /api\.search\.brave\.com/.test(provider.baseUrl ?? "")
-    )
-  ) ?? null;
-}
-
 function validUrl(value) {
   try {
     const url = new URL(value);
@@ -47,13 +38,103 @@ function resultKey(value) {
   return `${url.hostname.replace(/^www\./, "")}${url.pathname.replace(/\/$/, "")}`.toLowerCase();
 }
 
-// Bei einem einzelnen Begriff wie „google“ steht die Seite <begriff>.com (google.com) immer ganz oben.
-function promoteOfficialSite(query, citations) {
+const TIMEZONE_COUNTRIES = {
+  "Europe/Berlin": "DE",
+  "Europe/Busingen": "DE",
+  "Europe/Vienna": "AT",
+  "Europe/Zurich": "CH",
+  "Europe/London": "GB",
+  "Europe/Paris": "FR",
+  "Europe/Madrid": "ES",
+  "Europe/Rome": "IT",
+  "Europe/Amsterdam": "NL",
+  "Europe/Warsaw": "PL",
+  "Europe/Stockholm": "SE",
+  "Europe/Brussels": "BE",
+  "Europe/Lisbon": "PT",
+  "America/New_York": "US",
+  "America/Chicago": "US",
+  "America/Denver": "US",
+  "America/Los_Angeles": "US",
+  "America/Phoenix": "US",
+  "America/Toronto": "CA",
+  "America/Vancouver": "CA",
+  "Australia/Sydney": "AU",
+  "Australia/Melbourne": "AU",
+  "Asia/Tokyo": "JP",
+};
+
+const LANG_COUNTRIES = {
+  de: "DE",
+  fr: "FR",
+  it: "IT",
+  es: "ES",
+  nl: "NL",
+  pl: "PL",
+  pt: "PT",
+  sv: "SE",
+  ja: "JP",
+};
+
+const COUNTRY_TLDS = {
+  DE: "de",
+  AT: "at",
+  CH: "ch",
+  GB: "co.uk",
+  FR: "fr",
+  ES: "es",
+  IT: "it",
+  NL: "nl",
+  PL: "pl",
+  SE: "se",
+  BE: "be",
+  PT: "pt",
+  JP: "co.jp",
+  CA: "ca",
+  AU: "com.au",
+};
+
+export function detectSearchRegion() {
+  const locales = Array.isArray(navigator?.languages) && navigator.languages.length
+    ? navigator.languages
+    : [navigator?.language].filter(Boolean);
+  let lang = "";
+  let localeCountry = "";
+  for (const entry of locales) {
+    const parts = String(entry ?? "").trim().split(/[-_]/);
+    if (!lang && /^[a-z]{2}$/i.test(parts[0] ?? "")) {
+      lang = parts[0].toLowerCase();
+    }
+    const regionPart = parts.find((part, index) => index > 0 && /^[a-z]{2}$/i.test(part));
+    if (!localeCountry && regionPart) {
+      localeCountry = regionPart.toUpperCase();
+    }
+    if (lang && localeCountry) break;
+  }
+  const timeZone = Intl.DateTimeFormat?.().resolvedOptions?.().timeZone ?? "";
+  const tzCountry = TIMEZONE_COUNTRIES[timeZone] ?? "";
+  // Bei englischer Browser-UI (z. B. en-US) in Europa hat die Zeitzone Vorrang.
+  const country = localeCountry === "US" && tzCountry && tzCountry !== "US"
+    ? tzCountry
+    : (localeCountry || tzCountry || LANG_COUNTRIES[lang] || "");
+  return { country, lang };
+}
+
+// Bei einem einzelnen Begriff wie „google“ steht die passende offizielle Seite immer ganz oben.
+function promoteOfficialSite(query, citations, country = "") {
   const term = query.trim().toLowerCase();
   if (!/^[a-z0-9-]+$/.test(term)) return citations;
-  const official = `${term}.com`;
-  const isOfficial = (citation) => validUrl(citation.url)?.hostname.replace(/^www\./, "") === official;
-  return [...citations.filter(isOfficial), ...citations.filter((citation) => !isOfficial(citation))];
+  const localTld = COUNTRY_TLDS[country];
+  const localHost = localTld ? `${term}.${localTld}` : "";
+  const comHost = `${term}.com`;
+  const hostOf = (citation) => validUrl(citation.url)?.hostname.replace(/^www\./, "") ?? "";
+  const isLocal = (citation) => Boolean(localHost) && hostOf(citation) === localHost;
+  const isCom = (citation) => hostOf(citation) === comHost;
+  return [
+    ...citations.filter(isLocal),
+    ...citations.filter((c) => !isLocal(c) && isCom(c)),
+    ...citations.filter((c) => !isLocal(c) && !isCom(c)),
+  ];
 }
 
 function cleanText(value, maxLength = DESCRIPTION_MAX_CHARS) {
@@ -105,7 +186,7 @@ function annotationResults(annotations) {
   return results;
 }
 
-function mergeCitations(annotations, content) {
+function mergeCitations(annotations, content, limit = SOURCE_COUNT) {
   const fromAnnotations = annotationResults(annotations);
   const structured = parseStructuredResults(content);
   const entries = structured.length ? structured : [...fromAnnotations.values()];
@@ -121,13 +202,22 @@ function mergeCitations(annotations, content) {
       url: entry.url,
       content: entry.description || fallback?.description || "",
     });
-    if (citations.length >= SOURCE_COUNT) break;
+    if (citations.length >= limit) break;
   }
   return citations;
 }
 
 // Liefert eindeutige, präzise Web-Treffer mit kurzen Beschreibungen.
-export async function searchWeb({ baseUrl, apiKey, query }) {
+export async function searchWeb({ baseUrl, apiKey, query, limit = SOURCE_COUNT, excludeUrls = [] }) {
+  const { country, lang } = detectSearchRegion();
+  const regionHint = country || lang
+    ? `Bevorzuge Ergebnisse aus der Region ${country || "lokal"} (Sprache: ${lang || "de"}), sofern die Anfrage nicht ausdrücklich ein anderes Land betrifft.`
+    : "";
+  const searchInstructions = SEARCH_SYSTEM.replace(`bis zu ${SOURCE_COUNT}`, `bis zu ${limit}`);
+  const instructions = regionHint ? `${searchInstructions}\n${regionHint}` : searchInstructions;
+  const requestQuery = excludeUrls.length
+    ? `${query}\n\nFinde weitere Ergebnisse und verwende keines dieser bereits angezeigten URLs: ${excludeUrls.join(", ")}`
+    : query;
   let response;
   try {
     response = await fetch(openRouterResponsesEndpoint(baseUrl), {
@@ -135,15 +225,15 @@ export async function searchWeb({ baseUrl, apiKey, query }) {
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
         model: "google/gemini-3.5-flash",
-        instructions: SEARCH_SYSTEM,
-        input: query,
+        instructions,
+        input: requestQuery,
         tools: [{
           type: "openrouter:web_search",
           parameters: {
             engine: "exa",
             mode: "instant",
-            max_results: SOURCE_COUNT,
-            max_total_results: SOURCE_COUNT,
+            max_results: limit,
+            max_total_results: limit,
             max_characters: 500,
           },
         }],
@@ -161,28 +251,48 @@ export async function searchWeb({ baseUrl, apiKey, query }) {
   }
 
   const { answer, annotations } = parseResponsesResult(await response.json());
-  return { answer, citations: promoteOfficialSite(query, mergeCitations(annotations, answer)) };
+  return { answer, citations: promoteOfficialSite(query, mergeCitations(annotations, answer, limit), country) };
 }
 
-export async function searchWebBrave({ apiKey, query }) {
-  const url = `/api/search/brave?q=${encodeURIComponent(query)}`;
-  const response = await fetch(url, {
+export async function searchSerpApi({ apiKey, engine, query, place, client, start, signal, httpError = "SerpApi antwortet mit HTTP" }) {
+  const { country, lang } = detectSearchRegion();
+  const params = new URLSearchParams({ engine });
+  if (place?.placeId) {
+    params.set("place_id", place.placeId);
+  } else if (place?.dataId) {
+    params.set("data_id", place.dataId);
+    params.set("lat", place.lat);
+    params.set("lon", place.lon);
+  } else {
+    params.set("q", query);
+  }
+  if (country) params.set("country", country);
+  if (lang) params.set("lang", lang);
+  if (client) params.set("client", client);
+  if (Number.isInteger(start) && start > 0) params.set("start", String(start));
+  const response = await fetch(`/api/search/serpapi?${params}`, {
     headers: { Authorization: `Bearer ${apiKey}` },
+    signal,
   });
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 300);
-    throw new Error(`Brave Search antwortet mit HTTP ${response.status}: ${detail}`);
+    throw new Error(`${httpError} ${response.status}${detail ? `: ${detail}` : ""}`);
   }
-  const data = await response.json();
-  const citations = (data?.web?.results ?? [])
-    .map((entry) => ({
-      title: cleanText(entry?.title, TITLE_MAX_CHARS),
-      url: validUrl(entry?.url)?.href ?? "",
-      content: cleanText(entry?.description),
-    }))
-    .filter((entry) => entry.url)
-    .slice(0, SOURCE_COUNT);
-  return { answer: "", citations: promoteOfficialSite(query, citations) };
+  return response.json();
+}
+
+export async function searchDirections({ apiKey, origin, lat, lon, mode }) {
+  const { country, lang } = detectSearchRegion();
+  const response = await fetch("/api/maps/directions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ origin, lat, lon, mode, country, lang }),
+  });
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 300);
+    throw new Error(`Routenabfrage fehlgeschlagen (HTTP ${response.status})${detail ? `: ${detail}` : ""}`);
+  }
+  return response.json();
 }
 
 const PLACES_COUNT = 6;
@@ -275,23 +385,12 @@ function imageHit(imageUrl, pageUrl, title, query) {
   };
 }
 
-function parseBraveImages(data, query) {
-  return (data.results ?? [])
+function parseSerpApiImages(data, query) {
+  return (data.images_results ?? [])
     .map((item) => imageHit(
-      item.properties?.url ?? item.thumbnail?.src,
-      item.url ?? item.properties?.url,
-      item.title,
-      query
-    ))
-    .filter(Boolean);
-}
-
-function parseOpenverseImages(data, query) {
-  return (data.results ?? [])
-    .map((item) => imageHit(
-      item.thumbnail ?? item.url,
-      item.foreign_landing_url,
-      item.title,
+      validUrl(item?.original) ? item.original : item?.thumbnail,
+      item?.link,
+      item?.title,
       query
     ))
     .filter(Boolean);
@@ -311,10 +410,11 @@ function parseWikimediaImages(data, query) {
     .filter(Boolean);
 }
 
-async function fetchImageProvider(endpoint, name, query, headers = {}) {
+async function fetchImageProvider(endpoint, name, query) {
+  const params = new URLSearchParams({ q: query });
   let response;
   try {
-    response = await fetch(`${endpoint}?q=${encodeURIComponent(query)}`, { headers });
+    response = await fetch(`${endpoint}?${params}`);
   } catch {
     throw new Error(`${name} ist nicht erreichbar.`);
   }
@@ -325,7 +425,8 @@ async function fetchImageProvider(endpoint, name, query, headers = {}) {
   return response.json();
 }
 
-export async function searchImages({ braveApiKey = "", query }) {
+export async function searchImages({ serpApiKey, query }) {
+  if (!serpApiKey) throw new Error("SerpApi-API-Key fehlt. Bitte in Einstellungen → Provider hinterlegen.");
   const seen = new Set();
   const images = [];
   const providers = [];
@@ -341,31 +442,21 @@ export async function searchImages({ braveApiKey = "", query }) {
     if (images.some((entry) => entries.includes(entry))) providers.push(provider);
   };
 
-  const searches = [];
-  if (braveApiKey) {
-    searches.push({
-      name: "Brave",
-      run: () => fetchImageProvider(
-        "/api/images/brave",
-        "Brave",
-        query,
-        { Authorization: `Bearer ${braveApiKey}` }
-      ),
-      parse: parseBraveImages,
-    });
+  const data = await searchSerpApi({ apiKey: serpApiKey, engine: "google_images", query });
+  if (typeof data?.error === "string") throw new Error(`SerpApi: ${data.error.replaceAll(serpApiKey, "[geschwärzt]")}`);
+  if (!data || typeof data !== "object" || Array.isArray(data)
+      || (data.images_results != null && !Array.isArray(data.images_results))) {
+    throw new Error("SerpApi hat ungültige Bilddaten geliefert.");
   }
-  searches.push(
-    {
-      name: "Openverse",
-      run: () => fetchImageProvider("/api/images/openverse", "Openverse", query),
-      parse: parseOpenverseImages,
-    },
+  append(parseSerpApiImages(data, query), "SerpApi");
+
+  const searches = [
     {
       name: "Wikimedia Commons",
       run: () => fetchImageProvider("/api/images/wikimedia", "Wikimedia Commons", query),
       parse: parseWikimediaImages,
     }
-  );
+  ];
 
   for (const search of searches) {
     if (images.length >= IMAGE_COUNT) break;

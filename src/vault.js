@@ -7,12 +7,30 @@ const FORMAT = "opensearchy-vault";
 const VERSION = 1;
 const ITERATIONS = 600000;
 const DEFAULT_PROVIDERS = [
-  { id: "brave-search", name: "Brave Search", baseUrl: "https://api.search.brave.com/res/v1" },
   { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1" },
   { id: "mistral", name: "Mistral", baseUrl: "https://api.mistral.ai/v1" },
   { id: "groq", name: "Groq", baseUrl: "https://api.groq.com/openai/v1" },
   { id: "openrouter", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
 ];
+const WORD_PREFIXES = [
+  "abend", "ahorn", "amber", "atlas", "blau", "bogen", "brise", "buche",
+  "dawn", "diamant", "ebbe", "eiche", "falke", "feder", "feuer", "fluss",
+  "gold", "gruen", "hafen", "herbst", "insel", "jasmin", "komet", "licht",
+  "mond", "nebel", "ocean", "perle", "regen", "silber", "sonne", "winter",
+];
+const WORD_SUFFIXES = [
+  "adler", "allee", "anker", "apfel", "bach", "baum", "berg", "birke",
+  "blume", "bote", "bruecke", "bucht", "dohle", "dorf", "duene", "farn",
+  "feld", "fels", "fichte", "flamme", "garten", "glanz", "glocke", "hain",
+  "himmel", "horn", "igel", "kette", "kiesel", "klang", "korn", "krone",
+  "lilie", "loewe", "luft", "mauer", "meer", "moos", "nacht", "nest",
+  "pfad", "quelle", "rose", "sand", "schale", "schiff", "schnee", "see",
+  "stern", "stein", "tal", "tanne", "teich", "turm", "ufer", "wald",
+  "welle", "wiese", "wind", "wolke", "wurzel", "zeit", "zelt", "zweig",
+];
+const WORDS = WORD_PREFIXES.flatMap((prefix) => WORD_SUFFIXES.map((suffix) => `${prefix}-${suffix}`));
+const WORD_INDEX = new Map(WORDS.map((word, index) => [word, index]));
+const WORD_BACKUP_MAGIC = "OSY2";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -40,6 +58,7 @@ function emptyData() {
     chat: { history: [], transcript: [], sources: null },
     chats: [],
     chatPreferences: { target: null, recent: [] },
+    searchSettings: { serpApiKey: "" },
   };
 }
 
@@ -151,8 +170,101 @@ export function vaultData() {
   return data;
 }
 
-export function exportVault() {
-  return stored ?? "";
+export async function exportVaultWords() {
+  if (!data) throw new Error("Vault ist gesperrt.");
+  const payload = encoder.encode(JSON.stringify(data));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+  const packet = new Uint8Array(4 + 4 + digest.length + payload.length);
+  packet.set(encoder.encode(WORD_BACKUP_MAGIC), 0);
+  new DataView(packet.buffer).setUint32(4, payload.length, false);
+  packet.set(digest, 8);
+  packet.set(payload, 8 + digest.length);
+
+  const tokens = [];
+  let accumulator = 0;
+  let bits = 0;
+  for (const byte of packet) {
+    accumulator = accumulator * 256 + byte;
+    bits += 8;
+    while (bits >= 11) {
+      bits -= 11;
+      const index = Math.floor(accumulator / 2 ** bits);
+      tokens.push(WORDS[index]);
+      accumulator %= 2 ** bits;
+    }
+  }
+  if (bits) tokens.push(WORDS[accumulator * 2 ** (11 - bits)]);
+  return `${WORD_BACKUP_MAGIC}\n${tokens.join(" ")}`;
+}
+
+export async function decodeVaultWords(text) {
+  const normalized = text.trim().toLowerCase().split(/\s+/);
+  const magic = normalized.shift()?.toUpperCase();
+  if (magic !== WORD_BACKUP_MAGIC) {
+    throw new Error("Die Wortfolge beginnt nicht mit OSY2.");
+  }
+  if (!normalized.length) throw new Error("Die Wortfolge enthält keine Backup-Daten.");
+
+  const bytes = [];
+  let accumulator = 0;
+  let bits = 0;
+  for (const token of normalized) {
+    const index = WORD_INDEX.get(token);
+    if (index === undefined) throw new Error(`Unbekanntes Wort: „${token}“.`);
+    accumulator = accumulator * 2048 + index;
+    bits += 11;
+    while (bits >= 8) {
+      bits -= 8;
+      bytes.push(Math.floor(accumulator / 2 ** bits));
+      accumulator %= 2 ** bits;
+    }
+  }
+
+  const packet = new Uint8Array(bytes);
+  if (packet.length < 40 || decoder.decode(packet.slice(0, 4)) !== magic) {
+    throw new Error("Die Wortfolge ist beschädigt oder unvollständig.");
+  }
+  const length = new DataView(packet.buffer, packet.byteOffset).getUint32(4, false);
+  if (length <= 0 || packet.length < 40 + length) {
+    throw new Error("Die Wortfolge ist beschädigt oder unvollständig.");
+  }
+  const payload = packet.slice(40, 40 + length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+  const expected = packet.slice(8, 40);
+  if (digest.some((byte, index) => byte !== expected[index])) {
+    throw new Error("Prüfsumme der Wortfolge stimmt nicht. Bitte die Wörter vollständig und unverändert übernehmen.");
+  }
+  return { magic, payload: decoder.decode(payload) };
+}
+
+export async function importVaultWords(words, password) {
+  if (password.length < 8) throw new Error("Das neue Master-Passwort muss mindestens 8 Zeichen lang sein.");
+  const { payload } = await decodeVaultWords(words);
+  let restored;
+  try {
+    restored = JSON.parse(payload);
+  } catch {
+    throw new Error("Die Wortfolge enthält keinen gültigen OpenSearchy-Vault.");
+  }
+  if (restored?.format === FORMAT) {
+    throw new Error("Verschlüsselte Vault-Dateien können nicht als Wort-Backup importiert werden.");
+  }
+  const nextSession = await newSession(password);
+  const nextData = withDefaultProviders(restored);
+  const previousSession = session;
+  const previousData = data;
+  const previousStored = stored;
+  session = nextSession;
+  data = nextData;
+  try {
+    await persist();
+    saveSession();
+  } catch (err) {
+    session = previousSession;
+    data = previousData;
+    stored = previousStored;
+    throw new Error(`Wort-Backup konnte nicht gespeichert werden: ${err.message}`);
+  }
 }
 
 export async function createVault(password) {
@@ -171,7 +283,23 @@ export async function unlockVault(password) {
 }
 
 function withDefaultProviders(current) {
-  const merged = { ...emptyData(), ...current };
+  const base = emptyData();
+  const merged = {
+    ...base,
+    ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}),
+    providers: Array.isArray(current?.providers) ? current.providers : base.providers,
+    prompts: Array.isArray(current?.prompts) ? current.prompts : base.prompts,
+    agents: Array.isArray(current?.agents) ? current.agents : base.agents,
+    chats: Array.isArray(current?.chats) ? current.chats : base.chats,
+    chat: { ...base.chat, ...(current?.chat ?? {}) },
+    chatPreferences: { ...base.chatPreferences, ...(current?.chatPreferences ?? {}) },
+    searchSettings: {
+      ...base.searchSettings,
+      ...(typeof current?.searchSettings?.serpApiKey === "string"
+        ? { serpApiKey: current.searchSettings.serpApiKey }
+        : {}),
+    },
+  };
   merged.providers = merged.providers.filter((provider) => provider.id !== "perplexity");
   const existingIds = new Set(merged.providers.map((provider) => provider.id));
   for (const provider of DEFAULT_PROVIDERS) {
@@ -203,14 +331,6 @@ export async function restoreVault() {
     sessionStorage.removeItem(SESSION_KEY);
     return false;
   }
-}
-
-export async function importVault(text, password) {
-  const opened = await openEnvelope(text, password);
-  session = opened.session;
-  data = opened.data;
-  await persist();
-  saveSession();
 }
 
 export async function saveVault() {

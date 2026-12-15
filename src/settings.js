@@ -3,10 +3,10 @@ import { bindModelSelect, fillModelSelect, loadModels, readModel } from "/js/mod
 import {
   changePassword,
   createVault,
-  exportVault,
+  exportVaultWords,
   forgetVault,
   hasStoredVault,
-  importVault,
+  importVaultWords,
   isUnlocked,
   lockVault,
   restoreVault,
@@ -50,12 +50,19 @@ let editing = null;
 
 export function initSettings() {
   $("settings-btn").addEventListener("click", openSettings);
+  $("search-settings-btn").addEventListener("click", openSettings);
   $("settings-close").addEventListener("click", closeSettings);
   for (const button of settingsModal.querySelectorAll(".tab-btn")) {
     button.addEventListener("click", () => showTab(button.dataset.tab));
   }
   masterForm.addEventListener("submit", onMasterSubmit);
   $("master-cancel").addEventListener("click", () => closeMaster(false));
+  $("master-login-tab").addEventListener("click", () => showMasterTab("login"));
+  $("master-recovery-tab").addEventListener("click", () => showMasterTab("recovery"));
+  $("master-welcome-cancel").addEventListener("click", () => closeMaster(false));
+  $("master-welcome-continue").addEventListener("click", continueMasterSetup);
+  $("master-recovery-form").addEventListener("submit", onMasterRecoverySubmit);
+  $("master-recovery-cancel").addEventListener("click", () => closeMaster(false));
   $("confirm-ok").addEventListener("click", () => closeConfirm(true));
   $("confirm-cancel").addEventListener("click", () => closeConfirm(false));
   $("agent-cancel").addEventListener("click", closeAgent);
@@ -76,19 +83,34 @@ export function initSettings() {
 export async function requireVault() {
   if (isUnlocked() || (await restoreVault())) return true;
   const creating = !hasStoredVault();
-  $("master-title").textContent = creating ? "Master-Passwort festlegen" : "Master-Passwort";
+  $("master-title").textContent = creating ? "Willkommen bei OpenSearchy" : "Master-Passwort";
   $("master-text").textContent = creating
-    ? "Mit diesem Passwort werden API-Keys, Provider und Prompts verschlüsselt. Es wird nirgends gespeichert; ohne Passwort sind die Daten nicht wiederherstellbar."
+    ? "Mit diesem Passwort werden API-Keys, Provider, Prompts und Chats verschlüsselt. Es wird nicht gespeichert; ohne Passwort oder Wort-Backup sind die Daten nicht wiederherstellbar."
     : "Master-Passwort eingeben, um den verschlüsselten Speicher zu entsperren.";
+  $("master-text").hidden = creating;
+  $("master-welcome").hidden = !creating;
+  $("master-tabs").hidden = creating;
   $("master-confirm-field").hidden = !creating;
   $("master-password-confirm").required = creating;
   $("master-password").autocomplete = creating ? "new-password" : "current-password";
   $("master-submit").textContent = creating ? "Speichern" : "Entsperren";
+  showMasterTab("login");
+  masterForm.hidden = creating;
+  $("master-recovery-tab").hidden = creating;
   masterModal.hidden = false;
-  $("master-password").focus();
+  if (creating) $("master-welcome-continue").focus();
+  else $("master-password").focus();
   return new Promise((resolve) => {
     masterResolve = resolve;
   });
+}
+
+function continueMasterSetup() {
+  $("master-welcome").hidden = true;
+  $("master-title").textContent = "Master-Passwort festlegen";
+  $("master-text").hidden = false;
+  masterForm.hidden = false;
+  $("master-password").focus();
 }
 
 export function confirmDialog(message, okLabel = "Löschen") {
@@ -131,7 +153,7 @@ function renderAll() {
   renderSecurity();
 }
 
-async function commit() {
+async function commit(detail = null) {
   try {
     await saveVault();
   } catch (err) {
@@ -139,7 +161,7 @@ async function commit() {
     return;
   }
   renderAll();
-  window.dispatchEvent(new Event("vault-changed"));
+  window.dispatchEvent(new CustomEvent("vault-changed", { detail }));
 }
 
 function renderAgents() {
@@ -195,9 +217,79 @@ function renderLibrary(tab) {
       renderLibrary(tab);
     }),
   ];
+  if (tab === "providers") parts.unshift(serpApiSettings(), copilotSubscriptionSettings());
   if (editing?.tab === tab) parts.push(editorForm(tab, fields, editing.item));
   parts.push(list);
   $(`tab-${tab}`).replaceChildren(...parts);
+}
+
+function copilotSubscriptionSettings() {
+  const status = el("p", "hint", "Noch nicht geprüft.");
+  const check = button("Copilot-Verbindung prüfen", "btn-secondary", async () => {
+    check.disabled = true;
+    status.textContent = "Verbindung wird geprüft …";
+    try {
+      const response = await fetch("/api/copilot/v1/models");
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error?.message ?? `HTTP ${response.status}`);
+      const count = Array.isArray(result.data) ? result.data.length : 0;
+      status.textContent = `Verbunden. ${count} Copilot-Modelle verfügbar.`;
+    } catch (error) {
+      status.textContent = `Keine Verbindung: ${error.message}. Copilot CLI installieren und „copilot login“ ausführen.`;
+    } finally {
+      check.disabled = false;
+    }
+  });
+  const install = el("a", "text-link", "Offizielle Installationsanleitung", {
+    href: "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
+    target: "_blank",
+    rel: "noopener noreferrer",
+  });
+  const group = el("div", "stack");
+  group.append(
+    el("p", "hint", "GitHub Copilot verwendet dein bestehendes Abo über die offizielle CLI-Anmeldung. OpenSearchy speichert dabei weder dein Passwort noch ein GitHub-Token."),
+    el("p", "hint", "macOS: brew install --cask copilot-cli. Danach im Terminal: copilot login."),
+    install,
+    check,
+    status
+  );
+  return section("GitHub Copilot-Abo", group);
+}
+
+function serpApiSettings() {
+  const data = vaultData();
+  const form = el("form", "editor");
+  const key = el("input", null, undefined, {
+    type: "password",
+    autocomplete: "new-password",
+    placeholder: data.searchSettings?.serpApiKey ? "API-Key ist gespeichert" : "SerpApi API-Key",
+  });
+  const group = el("div", "form-group");
+  group.append(
+    el("label", null, "SerpApi-Suche", { for: "serpapi-key" }),
+    el("p", "hint", "Der Schlüssel wird verschlüsselt gespeichert. Er wird für @google, @youtube, @amazon, @ebay und @maps verwendet."),
+    key
+  );
+  key.id = "serpapi-key";
+  const actions = el("div", "form-actions");
+  const save = el("button", "btn-primary", "API-Key speichern", { type: "submit" });
+  const remove = button("Gespeicherten Key entfernen", "btn-secondary", async () => {
+    data.searchSettings = { serpApiKey: "" };
+    await commit();
+  });
+  remove.disabled = !data.searchSettings?.serpApiKey;
+  actions.append(save, remove);
+  form.append(group, actions);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!key.value.trim()) return;
+    data.searchSettings = { serpApiKey: key.value.trim() };
+    key.value = "";
+    await commit();
+  });
+  const sectionEl = el("section", "search-provider-settings");
+  sectionEl.append(el("h3", null, "Suchanbieter"), form);
+  return sectionEl;
 }
 
 function editorForm(tab, fields, item) {
@@ -344,48 +436,90 @@ function closeAgent() {
 function renderSecurity() {
   $("tab-security").replaceChildren(
     el("p", "hint", "Der Speicher liegt verschlüsselt (AES-256-GCM, Schlüssel per PBKDF2 aus dem Master-Passwort) auf diesem Gerät im Anwendungsordner. Chats sind darin ebenfalls verschlüsselt."),
-    section("Sichern", toolbar("Verschlüsselte Datei herunterladen", downloadVault)),
-    section("Wiederherstellen", importForm()),
+    section("Dateiloses Wort-Backup", wordBackupExport()),
+    section("Wort-Backup wiederherstellen", wordImportForm()),
     section("Master-Passwort ändern", passwordForm()),
     section("Aktionen", actionRow())
   );
 }
 
-function downloadVault() {
-  const url = URL.createObjectURL(new Blob([exportVault()], { type: "application/json" }));
-  const link = el("a", null, undefined, {
-    href: url,
-    download: `opensearchy-vault-${new Date().toISOString().slice(0, 10)}.json`,
+function wordBackupExport() {
+  const note = el(
+    "p",
+    "hint",
+    "Die Wortfolge enthält den gesamten Speicher in geschützter Wortkodierung, aber ohne Passwortschutz. Wer die vollständige Wortfolge besitzt, kann die Daten lesen. Sie ist deshalb lang und muss wie ein Klartextgeheimnis behandelt werden."
+  );
+  const output = el("textarea", "word-backup-output", undefined, {
+    rows: "7",
+    readonly: "",
+    spellcheck: "false",
+    "aria-label": "Verschlüsseltes Wort-Backup",
   });
-  document.body.append(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  output.placeholder = "Wortfolge wird erzeugt …";
+  const copy = button("Wortfolge kopieren", "btn-secondary", async () => {
+    if (!output.value) return;
+    try {
+      await navigator.clipboard.writeText(output.value);
+      copy.textContent = "Kopiert";
+      setTimeout(() => {
+        copy.textContent = "Wortfolge kopieren";
+      }, 1600);
+    } catch {
+      output.focus();
+      output.select();
+      window.alert("Kopieren wurde vom Browser blockiert. Die Wortfolge wurde markiert; bitte manuell kopieren.");
+    }
+  });
+  copy.disabled = true;
+  exportVaultWords()
+    .then((words) => {
+      output.value = words;
+      output.placeholder = "";
+      copy.disabled = false;
+    })
+    .catch((err) => {
+      output.placeholder = `Erzeugen fehlgeschlagen: ${err.message}`;
+    });
+  const stack = el("div", "stack word-backup");
+  stack.append(note, output, copy);
+  return stack;
 }
 
-function importForm() {
-  const file = el("input", null, undefined, { type: "file", accept: "application/json,.json" });
+function wordImportForm() {
+  const words = el("textarea", null, undefined, {
+    rows: "8",
+    placeholder: "OSY2 ...",
+    spellcheck: "false",
+    "aria-label": "OSY2-Wortfolge",
+  });
   const password = el("input", null, undefined, {
     type: "password",
-    placeholder: "Master-Passwort der Datei",
-    autocomplete: "off",
+    placeholder: "Neues Master-Passwort",
+    autocomplete: "new-password",
+    minlength: "8",
   });
   const error = el("p", "form-error", undefined, { hidden: "" });
-  const run = button("Datei importieren (ersetzt den aktuellen Speicher)", "btn-danger", async () => {
+  const run = button("Wort-Backup importieren (ersetzt den aktuellen Speicher)", "btn-danger", async () => {
     error.hidden = true;
-    const selected = file.files[0];
-    if (!selected) return showError(error, "Bitte eine Datei wählen.");
-    if (!(await confirmDialog("Den aktuellen Speicher durch die Datei ersetzen?", "Ersetzen"))) return;
+    if (!words.value.trim()) return showError(error, "Bitte die vollständige Wortfolge einfügen.");
+    if (!(await confirmDialog("Den aktuellen Speicher durch die Wortfolge ersetzen?", "Ersetzen"))) return;
     try {
-      await importVault(await selected.text(), password.value);
+      await importVaultWords(words.value, password.value);
       password.value = "";
-      await commit();
+      words.value = "";
+      await commit({ replaced: true });
     } catch (err) {
       showError(error, err.message);
     }
   });
-  const stack = el("div", "stack");
-  stack.append(file, password, run, error);
+  const stack = el("div", "stack word-backup");
+  stack.append(
+    el("p", "hint", "OSY2 wird importiert und erhält ein neues Master-Passwort. Zeilenumbrüche und Leerzeichen werden ignoriert."),
+    words,
+    password,
+    run,
+    error
+  );
   return stack;
 }
 
@@ -469,11 +603,53 @@ async function onMasterSubmit(event) {
   }
 }
 
+function showMasterTab(name) {
+  const recovery = name === "recovery";
+  masterForm.hidden = recovery;
+  $("master-recovery-form").hidden = !recovery;
+  $("master-login-tab").classList.toggle("active", !recovery);
+  $("master-recovery-tab").classList.toggle("active", recovery);
+  if (recovery) $("master-recovery-seed").focus();
+  else $("master-password").focus();
+}
+
+async function onMasterRecoverySubmit(event) {
+  event.preventDefault();
+  const words = $("master-recovery-seed").value.trim();
+  const password = $("master-recovery-password").value;
+  const confirmation = $("master-recovery-confirm").value;
+  const error = $("master-recovery-error");
+  error.hidden = true;
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return showError(error, `Mindestens ${MIN_PASSWORD_LENGTH} Zeichen für das neue Passwort.`);
+  }
+  if (password !== confirmation) return showError(error, "Passwörter stimmen nicht überein.");
+
+  const submit = $("master-recovery-submit");
+  submit.disabled = true;
+  submit.textContent = "Wird wiederhergestellt …";
+  try {
+    await importVaultWords(words, password);
+    window.dispatchEvent(new CustomEvent("vault-changed", { detail: { replaced: true } }));
+    closeSettings();
+    closeMaster(true);
+  } catch (err) {
+    showError(error, err.message);
+  } finally {
+    submit.disabled = false;
+    submit.textContent = "Vault wiederherstellen";
+  }
+}
+
 function closeMaster(ok) {
   masterModal.hidden = true;
   $("master-password").value = "";
   $("master-password-confirm").value = "";
   $("master-error").hidden = true;
+  $("master-recovery-seed").value = "";
+  $("master-recovery-password").value = "";
+  $("master-recovery-confirm").value = "";
+  $("master-recovery-error").hidden = true;
   const resolve = masterResolve;
   masterResolve = null;
   resolve?.(ok);

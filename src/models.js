@@ -47,6 +47,7 @@ export const MODEL_CATALOG = {
     "meta-llama/llama-4-maverick",
     "mistralai/mistral-large-2512",
   ],
+  "github-copilot": ["auto"],
 };
 
 export function bindModelSelect(select, customInput) {
